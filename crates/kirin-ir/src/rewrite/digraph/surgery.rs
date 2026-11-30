@@ -1,3 +1,5 @@
+use rustc_hash::FxHashSet;
+
 use crate::arena::{GetInfo, GetInfoMut};
 use crate::{DiGraph, DiGraphInfo, Dialect, SSAValue, Statement, Use};
 
@@ -20,6 +22,74 @@ impl<'a, L: Dialect> Rewriter<'a, L> {
             info.remove_node(stmt);
         }
         self.tombstone_statement(stmt, None);
+
+        self.events
+            .push(MutationEvent::ChangedDiGraphTopology { graph });
+        Ok(())
+    }
+
+    /// Erase the members `stmts` of `graph` at once, as
+    /// [`Rewriter::erase_statement`] would one by one, in O(the graph's
+    /// members) plus the erased statements' operands and edges. The other
+    /// members keep their order. A statement listed twice is erased once.
+    ///
+    /// The results of the erased statements may be used only by one
+    /// another's operands, so a dead chain goes in one call: in `%b = x %a`,
+    /// `%a` and `%b` can be erased together, but `%a` alone cannot.
+    ///
+    /// Rejects, leaving the stage untouched, if `graph` is unknown
+    /// ([`RewriteError::UnknownDiGraph`]), a statement is not a live member
+    /// of it ([`RewriteError::NotDiGraphMember`]), or a result is used
+    /// elsewhere, by a yield or another statement
+    /// ([`RewriteError::StatementResultsInUse`]). Records
+    /// [`MutationEvent::ErasedStatement`] for each statement, then one
+    /// [`MutationEvent::ChangedDiGraphTopology`]; nothing for an empty list.
+    pub fn erase_digraph_members(
+        &mut self,
+        graph: DiGraph,
+        stmts: &[Statement],
+    ) -> Result<(), RewriteError> {
+        let info = self.live_digraph(graph)?;
+        let mut erased = FxHashSet::default();
+        for &stmt in stmts {
+            if stmt.get_info(self.stage).is_none() || info.node_idx_of(stmt).is_none() {
+                return Err(RewriteError::NotDiGraphMember { stmt, graph });
+            }
+            erased.insert(stmt);
+        }
+        // A use from inside the set: an operand of an erased statement.
+        let is_erased_operand = |site: &Use| match *site {
+            Use::StatementOperand { stmt: user, .. } => erased.contains(&user),
+            Use::DiGraphYield { .. } => false,
+        };
+        // Reject a statement whose results are used outside the set. Runs
+        // after the set is built: a user may come after its producer in
+        // `stmts`.
+        for &stmt in stmts {
+            let mut uses = stmt
+                .expect_info(self.stage)
+                .definition
+                .results()
+                .filter_map(|&result| SSAValue::from(result).get_info(self.stage))
+                .flat_map(|value| value.uses());
+            if !uses.all(is_erased_operand) {
+                return Err(RewriteError::StatementResultsInUse(stmt));
+            }
+        }
+        if erased.is_empty() {
+            return Ok(());
+        }
+
+        graph
+            .get_info_mut(self.stage)
+            .expect("graph is live in this stage")
+            .remove_nodes(&erased);
+        for &stmt in stmts {
+            // A statement listed twice is already erased.
+            if stmt.get_info(self.stage).is_some() {
+                self.tombstone_statement(stmt, None);
+            }
+        }
 
         self.events
             .push(MutationEvent::ChangedDiGraphTopology { graph });
